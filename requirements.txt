@@ -1,0 +1,39 @@
+# =============================================================================
+# CLVForge – Runtime dependencies
+# Install: pip install -r requirements.txt
+# =============================================================================
+
+# ── Core data ──────────────────────────────────────────────────────────────────
+pandas==2.2.2
+numpy==1.26.4
+scipy==1.13.1
+
+# ── Probabilistic CLV (BG/NBD + Gamma-Gamma) ──────────────────────────────────
+lifetimes==0.11.3
+
+# ── Machine Learning ───────────────────────────────────────────────────────────
+scikit-learn==1.5.1
+xgboost==2.1.1
+joblib==1.4.2
+
+# ── Database ───────────────────────────────────────────────────────────────────
+psycopg[binary]==3.2.1
+sqlalchemy==2.0.31
+
+# ── API ────────────────────────────────────────────────────────────────────────
+fastapi==0.112.0
+uvicorn[standard]==0.30.5
+pydantic==2.8.2
+pydantic-settings==2.4.0
+python-multipart==0.0.9
+
+# ── Frontend (static files served by FastAPI) ──────────────────────────────────
+aiofiles>=23.2.1
+
+# ── Utilities ──────────────────────────────────────────────────────────────────
+python-dotenv==1.0.1
+httpx==0.27.0
+loguru==0.7.2
+typer==0.12.4
+tenacity==8.5.0
+rich==13.7.1
