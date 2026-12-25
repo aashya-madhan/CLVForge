@@ -11,6 +11,7 @@ from typing import Optional
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 class Settings(BaseSettings):
@@ -28,7 +29,8 @@ class Settings(BaseSettings):
     log_level:   str  = "INFO"
     log_json:    bool = False
 
-    # ── PostgreSQL ────────────────────────────────────────────────────────
+    
+    # ── PostgreSQL ────────────────────────────────────────
     postgres_host:     str = "localhost"
     postgres_port:     int = 5432
     postgres_db:       str = "clvforge"
@@ -37,10 +39,15 @@ class Settings(BaseSettings):
 
     @property
     def database_url_sync(self) -> str:
-        return (
-            f"postgresql+psycopg://{self.postgres_user}:{self.postgres_password}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
-        )
+        return URL.create(
+            drivername="postgresql+psycopg",
+            username=self.postgres_user,
+            password=self.postgres_password,
+            host=self.postgres_host,
+            port=self.postgres_port,
+            database=self.postgres_db,
+            query={"sslmode": "require"},
+        ).render_as_string(hide_password=False)
 
     @property
     def database_url_async(self) -> str:
@@ -48,6 +55,7 @@ class Settings(BaseSettings):
 
     db_echo:      bool = False
     db_pool_size: int  = 10
+
 
     # ── API ───────────────────────────────────────────────────────────────
     api_host:         str            = "0.0.0.0"
