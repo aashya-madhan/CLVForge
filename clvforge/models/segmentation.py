@@ -14,7 +14,7 @@ Combined RFM score maps to a named segment via a lookup table.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Optional
 
 import numpy as np
@@ -36,12 +36,12 @@ _SEGMENT_RULES: list[
 ] = [
     ((5, 5), (5, 5), "champions"),
     ((4, 5), (4, 5), "loyal_customers"),
-    ((3, 5), (3, 3), "potential_loyalists"),
+    ((4, 5), (3, 3), "potential_loyalists"),
     ((4, 5), (1, 2), "new_customers"),
     ((3, 4), (1, 2), "promising"),
     ((3, 3), (3, 3), "needs_attention"),
-    ((2, 3), (2, 3), "about_to_sleep"),
     ((2, 2), (3, 4), "at_risk"),
+    ((2, 3), (2, 3), "about_to_sleep"),
     ((1, 1), (4, 5), "cannot_lose_them"),
     ((2, 2), (1, 2), "hibernating"),
     ((1, 1), (1, 2), "lost"),
@@ -85,6 +85,7 @@ def _assign_quintile_scores(df: pd.DataFrame) -> pd.DataFrame:
     required_columns = [
         "customer_id",
         "recency_days",
+        "t_days",
         "frequency",
         "monetary_value",
     ]
@@ -105,6 +106,7 @@ def _assign_quintile_scores(df: pd.DataFrame) -> pd.DataFrame:
 
     numeric_columns = [
         "recency_days",
+        "t_days",
         "frequency",
         "monetary_value",
     ]
@@ -171,7 +173,7 @@ def _assign_quintile_scores(df: pd.DataFrame) -> pd.DataFrame:
     # RECENCY
     # ------------------------------------------------------------------
     #
-    # Lower recency_days = better.
+    # Fewer days since the most recent purchase yields a higher recency score.
     #
     # Example:
     #
@@ -184,7 +186,8 @@ def _assign_quintile_scores(df: pd.DataFrame) -> pd.DataFrame:
     # when many customers have identical recency values.
     # ------------------------------------------------------------------
 
-    recency_rank = df["recency_days"].rank(
+    days_since_purchase = df["t_days"] - df["recency_days"]
+    recency_rank = days_since_purchase.rank(
         method="first",
         ascending=True,
     )
@@ -338,7 +341,7 @@ def compute_rfm_segments(
 # ---------------------------------------------------------------------------
 
 def assign_segments(
-    as_of_date: Optional[str] = None,
+    as_of_date: Optional[date] = None,
 ) -> None:
     """
     Load latest RFM, compute segments, and write to:
@@ -349,28 +352,17 @@ def assign_segments(
     customer_segment_history is maintained as an SCD-2 style history.
     """
 
-    from clvforge.pipeline.features import (
-        load_transactions,
-        compute_rfm,
-    )
-
-    log.info(
-        "Loading transactions for segmentation..."
-    )
-
-    df_tx = load_transactions()
-
-    if df_tx.empty:
-        log.warning(
-            "No transactions – skipping segmentation"
-        )
-        return
-
-    # ------------------------------------------------------------------
-    # Compute RFM
-    # ------------------------------------------------------------------
-
-    rfm_df = compute_rfm(df_tx)
+    with get_sync_session() as session:
+        rows = session.execute(text("""
+            SELECT rf.customer_id::text AS customer_id, rf.recency_days, rf.t_days,
+                   rf.frequency, rf.monetary_value, rf.total_revenue
+            FROM clv.v_latest_clv lc
+            JOIN clv.rfm_features rf ON rf.customer_id = lc.customer_id
+                AND rf.as_of_date = lc.scoring_as_of
+            WHERE (CAST(:cutoff AS date) IS NULL OR lc.scoring_as_of = :cutoff)
+            ORDER BY rf.customer_id
+        """), {"cutoff": as_of_date}).mappings().all()
+    rfm_df = pd.DataFrame(rows)
 
     if rfm_df.empty:
         log.warning(
@@ -514,7 +506,7 @@ def assign_segments(
                           SELECT prediction_id
                           FROM clv.clv_predictions
                           WHERE customer_id = CAST(:cid AS uuid)
-                          ORDER BY predicted_at DESC
+                          ORDER BY predicted_at DESC, prediction_id DESC
                           LIMIT 1
                       )
                     """

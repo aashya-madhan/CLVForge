@@ -22,12 +22,13 @@ async def portfolio_kpis(db: AsyncSession = Depends(get_db)) -> dict:
             ROUND(AVG(predicted_clv)::numeric, 2)                   AS avg_predicted_clv,
             ROUND(PERCENTILE_CONT(0.5) WITHIN GROUP
                   (ORDER BY predicted_clv)::numeric, 2)             AS median_predicted_clv,
-            ROUND(SUM(ensemble_clv)::numeric, 2)                    AS total_portfolio_clv,
+            ROUND(SUM(predicted_clv)::numeric, 2)                    AS total_portfolio_clv,
             ROUND(AVG(alive_probability)::numeric, 4)               AS avg_p_alive,
             COUNT(*) FILTER (WHERE churn_risk = 'high')             AS high_churn_count,
             COUNT(*) FILTER (WHERE churn_risk = 'medium')           AS medium_churn_count,
             COUNT(*) FILTER (WHERE churn_risk = 'low')              AS low_churn_count,
-            COUNT(DISTINCT segment_name)                            AS active_segments
+            COUNT(DISTINCT segment_name)                            AS active_segments,
+            MAX(horizon_days), MAX(predicted_at), MAX(scoring_as_of), MAX(annual_discount_rate)
         FROM clv.v_latest_clv
     """)
     result = await db.execute(sql)
@@ -36,14 +37,18 @@ async def portfolio_kpis(db: AsyncSession = Depends(get_db)) -> dict:
         return {}
     return {
         "total_customers": row[0],
-        "avg_predicted_clv": float(row[1] or 0),
-        "median_predicted_clv": float(row[2] or 0),
-        "total_portfolio_clv": float(row[3] or 0),
-        "avg_p_alive": float(row[4] or 0),
+        "avg_predicted_clv": float(row[1]) if row[1] is not None else None,
+        "median_predicted_clv": float(row[2]) if row[2] is not None else None,
+        "total_portfolio_clv": float(row[3]) if row[3] is not None else None,
+        "avg_p_alive": float(row[4]) if row[4] is not None else None,
         "high_churn_count": row[5],
         "medium_churn_count": row[6],
         "low_churn_count": row[7],
         "active_segments": row[8],
+        "horizon_days": row[9],
+        "scored_at": row[10],
+        "scoring_as_of": row[11],
+        "annual_discount_rate": float(row[12]) if row[12] is not None else None,
     }
 
 
@@ -52,14 +57,13 @@ async def clv_distribution(
     bins: int = Query(default=20, ge=5, le=100),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Return CLV histogram data (percentile buckets)."""
+    """Return Rank-based CLV buckets with approximately equal counts."""
     sql = text("""
         WITH buckets AS (
             SELECT
-                NTILE(:bins) OVER (ORDER BY ensemble_clv) AS bucket,
-                ensemble_clv::float AS clv
+                NTILE(:bins) OVER (ORDER BY predicted_clv, customer_id) AS bucket,
+                predicted_clv::float AS clv
             FROM clv.v_latest_clv
-            WHERE ensemble_clv IS NOT NULL
         )
         SELECT
             bucket,
@@ -99,7 +103,7 @@ async def channel_performance(db: AsyncSession = Depends(get_db)) -> list[dict]:
             COUNT(*) FILTER (WHERE churn_risk = 'high')     AS high_churn
         FROM clv.v_latest_clv
         GROUP BY channel_name
-        ORDER BY avg_ensemble_clv DESC NULLS LAST
+        ORDER BY avg_clv DESC NULLS LAST, channel
     """)
     result = await db.execute(sql)
     return [
@@ -119,31 +123,17 @@ async def revenue_trend(
 ) -> list[dict]:
     """Return monthly total revenue and unique customer count."""
     sql = text("""
-        SELECT
-            DATE_TRUNC('month', order_date)::date AS month,
-            SUM(revenue)::float                  AS total_revenue,
-            COUNT(DISTINCT customer_id)          AS unique_customers,
-            AVG(revenue)::float                  AS avg_order_value,
-            COUNT(*)                             AS total_orders
-        FROM clv.transactions
-        WHERE order_date >= NOW() - INTERVAL ':months months'
-        GROUP BY DATE_TRUNC('month', order_date)
-        ORDER BY month
+        WITH latest AS (SELECT MAX(order_date AT TIME ZONE 'UTC') AS last_order FROM clv.transactions)
+        SELECT DATE_TRUNC('month', order_date AT TIME ZONE 'UTC')::date AS month,
+               SUM(revenue)::float, COUNT(DISTINCT customer_id),
+               AVG(revenue)::float, COUNT(*)
+        FROM clv.transactions CROSS JOIN latest
+        WHERE (order_date AT TIME ZONE 'UTC') >= DATE_TRUNC('month', last_order)
+          - make_interval(months => :months - 1)
+        GROUP BY 1
+        ORDER BY 1
     """)
-    # Use string interpolation for interval (parameterised intervals vary by driver)
-    sql2 = text(f"""
-        SELECT
-            DATE_TRUNC('month', order_date)::date AS month,
-            SUM(revenue)::float                  AS total_revenue,
-            COUNT(DISTINCT customer_id)          AS unique_customers,
-            AVG(revenue)::float                  AS avg_order_value,
-            COUNT(*)                             AS total_orders
-        FROM clv.transactions
-        WHERE order_date >= NOW() - INTERVAL '{months} months'
-        GROUP BY DATE_TRUNC('month', order_date)
-        ORDER BY month
-    """)
-    result = await db.execute(sql2)
+    result = await db.execute(sql, {"months": months})
     return [
         {
             "month": str(r[0]),
@@ -162,16 +152,16 @@ async def top_customers(
     segment: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict]:
-    """Return the top N customers ranked by ensemble CLV."""
+    """Return the top N customers ranked by primary revenue CLV."""
     where = "WHERE segment_name = :segment" if segment else ""
     sql = text(f"""
-        SELECT customer_id::text, external_id, segment_name,
+        SELECT customer_id::text, 'CID-' || left(replace(customer_id::text, '-', ''), 12), segment_name,
                channel_name, cohort_month::text,
                ensemble_clv::float, predicted_clv::float,
                alive_probability::float, churn_risk
         FROM clv.v_latest_clv
         {where}
-        ORDER BY ensemble_clv DESC NULLS LAST
+        ORDER BY predicted_clv DESC, customer_id
         LIMIT :limit
     """)
     params: dict = {"limit": limit}
@@ -183,9 +173,9 @@ async def top_customers(
         {
             "customer_id": r[0], "external_id": r[1], "segment": r[2],
             "channel": r[3], "cohort_month": r[4],
-            "ensemble_clv": round(float(r[5] or 0), 2),
+            "ensemble_clv": round(float(r[5]), 2) if r[5] is not None else None,
             "predicted_clv": round(float(r[6] or 0), 2),
-            "alive_probability": round(float(r[7] or 0), 4) if r[7] else None,
+            "alive_probability": round(float(r[7]), 4) if r[7] is not None else None,
             "churn_risk": r[8],
         }
         for r in result.fetchall()

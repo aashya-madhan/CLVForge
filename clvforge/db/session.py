@@ -7,10 +7,9 @@ from __future__ import annotations
 from contextlib import asynccontextmanager, contextmanager
 from typing import AsyncGenerator, Generator
 
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import NullPool
 
 from clvforge.core.config import settings
 from clvforge.utils.logger import get_logger
@@ -27,6 +26,7 @@ _sync_engine = create_engine(
     pool_size=5,
     max_overflow=10,
     connect_args={"options": "-csearch_path=clv,public"},
+    hide_parameters=True,
     echo=settings.db_echo,
 )
 
@@ -59,10 +59,11 @@ def get_sync_session() -> Generator[Session, None, None]:
 _async_engine = create_async_engine(
     settings.database_url_async,
     pool_pre_ping=True,
+    isolation_level="REPEATABLE READ",
     pool_size=10,
     max_overflow=20,
-    connect_args={"options": "-csearch_path=clv,public"},
-    echo=settings.db_echo,
+    connect_args={"options": "-csearch_path=clv,public -cdefault_transaction_read_only=on"},
+    hide_parameters=True,
 )
 
 AsyncSessionLocal = async_sessionmaker(
@@ -108,5 +109,5 @@ async def ping_db() -> bool:
             await conn.execute(text("SELECT 1"))
         return True
     except Exception as exc:
-        logger.warning(f"Database ping failed: {exc}")
+        logger.warning(f"Database ping failed ({type(exc).__name__})")
         return False

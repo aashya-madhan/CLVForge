@@ -17,7 +17,6 @@ This module handles:
 from __future__ import annotations
 
 import json
-import os
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,12 +30,13 @@ from lifetimes.utils import calibration_and_holdout_data
 from scipy import stats
 from sqlalchemy import text
 
+from clvforge.core.config import settings
 from clvforge.db.session import get_sync_session
 from clvforge.utils.logger import get_logger
 
 log = get_logger(__name__)
 
-ARTIFACTS_DIR = Path(os.getenv("ARTIFACTS_DIR", "artifacts"))
+ARTIFACTS_DIR = settings.artifacts_dir
 MODEL_NAME = "bgnbd"
 
 
@@ -90,6 +90,21 @@ def _load_rfm(as_of_date: Optional[str] = None) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Train
 # ---------------------------------------------------------------------------
+
+def validate_bgnbd_inputs(df: pd.DataFrame) -> None:
+    """Require valid purchase-day RFM for the BG/NBD likelihood."""
+    frequency, recency, age = df[["frequency", "recency_days", "t_days"]].to_numpy(dtype=float).T
+    if (
+        not np.isfinite([frequency, recency, age]).all()
+        or (age <= 0).any()
+        or (frequency < 0).any()
+        or (frequency != np.floor(frequency)).any()
+        or (recency < frequency).any()
+        or (recency > age).any()
+        or ((frequency == 0) != (recency == 0)).any()
+    ):
+        raise ValueError("Invalid BG/NBD purchase frequency, recency or customer age")
+
 
 def _fit_with_convergence_check(
     bgf: BetaGeoFitter,
@@ -151,6 +166,8 @@ def train_bgnbd_model(
     if df.empty:
         raise RuntimeError("No RFM data available for BG/NBD training")
 
+    validate_bgnbd_inputs(df)
+
     # Auto-retry with escalating penalizer if the optimizer fails to converge.
     # Each step doubles the regularisation strength until something sticks.
     retry_schedule = [penalizer_coef, penalizer_coef * 2, penalizer_coef * 5, 5.0]
@@ -177,7 +194,7 @@ def train_bgnbd_model(
 
     log.info(f"BG/NBD fitted parameters: {bgf.params_}")
 
-    # Evaluate in-sample LL and a simple holdout MAE
+    # Record fit diagnostics for the calibration sample only.
     metrics = _evaluate_bgnbd(bgf, df)
     log.info(f"BG/NBD metrics: {metrics}")
 
@@ -198,14 +215,7 @@ def train_bgnbd_model(
 
 
 def _evaluate_bgnbd(bgf: BetaGeoFitter, df: pd.DataFrame) -> dict:
-    """Compute in-sample log-likelihood and simple MAE on expected purchases."""
-    # lifetimes stores log-likelihood under different attribute names by version
-    ll = float(
-        getattr(bgf, "log_likelihood_", None)
-        or getattr(bgf, "_log_likelihood", None)
-        or 0.0
-    )
-
+    """Compare fit diagnostics within the calibration sample."""
     # Predict expected purchases over the observation period T
     df["pred_freq"] = bgf.predict(
         t=df["T"],
@@ -216,7 +226,12 @@ def _evaluate_bgnbd(bgf: BetaGeoFitter, df: pd.DataFrame) -> dict:
     mae = float(np.mean(np.abs(df["pred_freq"] - df["frequency"])))
     corr = float(df[["frequency", "pred_freq"]].corr().iloc[0, 1])
 
-    return {"log_likelihood": round(ll, 4), "in_sample_mae": round(mae, 4), "freq_corr": round(corr, 4)}
+    return {
+        "evaluation": "in_sample_diagnostics",
+        "temporal_evaluation": "unavailable",
+        "in_sample_mae": round(mae, 4) if np.isfinite(mae) else None,
+        "freq_corr": round(corr, 4) if np.isfinite(corr) else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +270,7 @@ def predict_purchases(
     rfm_df with added columns: predicted_purchases, alive_probability
     """
     df = rfm_df.copy()
+    validate_bgnbd_inputs(df)
     t_weeks = horizon_days / 7.0
     df["recency"] = df["recency_days"] / 7.0
     df["T"] = df["t_days"] / 7.0

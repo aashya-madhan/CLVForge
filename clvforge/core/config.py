@@ -5,11 +5,12 @@ Validated at startup via Pydantic v2 BaseSettings.
 
 from __future__ import annotations
 
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import field_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -20,6 +21,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # ── Application ───────────────────────────────────────────────────────
@@ -35,22 +37,27 @@ class Settings(BaseSettings):
     postgres_port:     int = 5432
     postgres_db:       str = "clvforge"
     postgres_user:     str = "clvforge"
-    postgres_password: str = "clvforge_secret"
+    postgres_password: SecretStr | None = None
+    postgres_sslmode: Literal["disable", "require", "verify-ca", "verify-full"] = "verify-full"
+    postgres_sslrootcert: Path | None = None
 
     @property
-    def database_url_sync(self) -> str:
+    def database_url_sync(self) -> URL:
         return URL.create(
             drivername="postgresql+psycopg",
             username=self.postgres_user,
-            password=self.postgres_password,
+            password=self.postgres_password.get_secret_value() if self.postgres_password else None,
             host=self.postgres_host,
             port=self.postgres_port,
             database=self.postgres_db,
-            query={"sslmode": "require"},
-        ).render_as_string(hide_password=False)
+            query={
+                "sslmode": self.postgres_sslmode,
+                **({"sslrootcert": str(self.postgres_sslrootcert)} if self.postgres_sslrootcert else {}),
+            },
+        )
 
     @property
-    def database_url_async(self) -> str:
+    def database_url_async(self) -> URL:
         return self.database_url_sync
 
     db_echo:      bool = False
@@ -61,8 +68,26 @@ class Settings(BaseSettings):
     api_host:         str            = "0.0.0.0"
     api_port:         int            = 8000
     api_workers:      int            = 2
-    api_cors_origins: list[str]      = ["http://localhost:8501", "http://localhost:3000"]
-    api_key:          Optional[str]  = None
+    api_cors_origins: list[str] = []
+    public_demo_enabled: bool = False
+    transaction_observed_through: date | None = None
+
+    @model_validator(mode="after")
+    def validate_demo(self):
+        local = self.postgres_host in {"localhost", "127.0.0.1", "::1"}
+        if not local and (
+            not self.postgres_password
+            or self.postgres_password.get_secret_value() in {"", "clvforge_secret"}
+            or self.postgres_sslmode != "verify-full"
+        ):
+            raise ValueError("Remote PostgreSQL requires an explicit password and verify-full TLS")
+        if self.public_demo_enabled and (
+            self.postgres_db != "clvforge_demo" or self.postgres_user != "clvforge_demo_reader"
+        ):
+            raise ValueError("Public demo requires the dedicated synthetic database and reader role")
+        if "*" in self.api_cors_origins:
+            raise ValueError("CORS requires explicit origins")
+        return self
 
     # ── Pipeline / model artifacts ────────────────────────────────────────
     artifacts_dir:       Path = Path("artifacts")

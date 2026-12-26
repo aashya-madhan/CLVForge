@@ -43,6 +43,11 @@ ANNUAL_DISCOUNT_RATE = 0.10
 # Train
 # ---------------------------------------------------------------------------
 
+def _positive_repeat_mask(df: pd.DataFrame) -> pd.Series:
+    spend = df["monetary_value"].astype(float)
+    return (df["frequency"] > 0) & np.isfinite(spend) & (spend > 0)
+
+
 def train_gamma_gamma_model(
     model_version: Optional[str] = None,
     penalizer_coef: float = 0.1,
@@ -68,7 +73,9 @@ def train_gamma_gamma_model(
         raise RuntimeError("No RFM data available for Gamma-Gamma training")
 
     # Filter to repeat purchasers only
-    repeat = df[df["frequency"] > 0].copy()
+    repeat = df.loc[_positive_repeat_mask(df)].copy()
+    if repeat.empty:
+        raise RuntimeError("Gamma-Gamma requires positive revenue from repeat purchases")
 
     log.info(
         f"Gamma-Gamma training on {len(repeat):,} repeat purchasers"
@@ -78,24 +85,27 @@ def train_gamma_gamma_model(
     # frequency ⊥ monetary_value
     corr = repeat[["frequency", "monetary_value"]].corr().iloc[0, 1]
 
-    if abs(corr) > 0.3:
-        log.warning(
-            f"Frequency–monetary correlation = {corr:.3f} (>0.3). "
-            "Gamma-Gamma independence assumption may be violated."
-        )
+    if not np.isfinite(corr):
+        log.info("Frequency–monetary Pearson correlation unavailable")
+    elif abs(corr) > 0.3:
+        log.warning(f"Frequency–monetary Pearson correlation is {corr:.3f}")
     else:
-        log.info(
-            f"Frequency–monetary correlation = {corr:.3f} ✓"
+        log.info(f"Frequency–monetary Pearson correlation is {corr:.3f}")
+
+    # Lifetimes allows q=1 at the constrained optimum, where mean spend
+    # is undefined. Retry with weaker regularization before rejecting the fit.
+    for penalty in dict.fromkeys((penalizer_coef, penalizer_coef / 10, penalizer_coef / 100, 0.0)):
+        ggf = GammaGammaFitter(penalizer_coef=penalty)
+        ggf.fit(
+            frequency=repeat["frequency"],
+            monetary_value=repeat["monetary_value"],
+            q_constraint=True,
         )
-
-    ggf = GammaGammaFitter(
-        penalizer_coef=penalizer_coef
-    )
-
-    ggf.fit(
-        frequency=repeat["frequency"],
-        monetary_value=repeat["monetary_value"],
-    )
+        if ggf.params_["q"] > 1 + np.sqrt(np.finfo(float).eps):
+            break
+        log.warning(f"Gamma-Gamma mean spend undefined at penalizer={penalty:g}")
+    else:
+        raise RuntimeError("Gamma-Gamma could not fit a finite population mean")
 
     log.info(
         f"Gamma-Gamma fitted: "
@@ -105,6 +115,7 @@ def train_gamma_gamma_model(
     )
 
     metrics = _evaluate_gg(ggf, repeat)
+    metrics["frequency_monetary_pearson"] = float(corr) if np.isfinite(corr) else None
 
     log.info(
         f"Gamma-Gamma metrics: {metrics}"
@@ -123,7 +134,7 @@ def train_gamma_gamma_model(
         training_rows=len(repeat),
         metrics=metrics,
         hyperparams={
-            "penalizer_coef": penalizer_coef
+            "penalizer_coef": penalty
         },
     )
 
@@ -134,42 +145,14 @@ def _evaluate_gg(
     ggf: GammaGammaFitter,
     df: pd.DataFrame
 ) -> dict:
-    """In-sample MAE of predicted vs actual monetary value."""
+    """Report in-sample spend fit diagnostics."""
+    from clvforge.models.evaluation import regression_metrics
 
-    pred = ggf.conditional_expected_average_profit(
-        frequency=df["frequency"],
-        monetary_value=df["monetary_value"],
-    )
-
-    mae = float(
-        np.mean(
-            np.abs(
-                pred - df["monetary_value"]
-            )
-        )
-    )
-
-    mape = float(
-        np.mean(
-            np.abs(
-                (
-                    pred - df["monetary_value"]
-                )
-                / df["monetary_value"].clip(lower=1)
-            )
-        )
-    )
-
-    ll = float(
-        getattr(ggf, "log_likelihood_", None)
-        or getattr(ggf, "_log_likelihood", None)
-        or 0.0
-    )
-
+    predicted = ggf.conditional_expected_average_profit(df["frequency"], df["monetary_value"])
     return {
-        "log_likelihood": round(ll, 4),
-        "monetary_mae": round(mae, 4),
-        "monetary_mape": round(mape, 4),
+        "evaluation": "in_sample_diagnostics",
+        "temporal_evaluation": "unavailable",
+        **regression_metrics(df["monetary_value"], predicted, "repeat_purchase_day_revenue"),
     }
 
 
@@ -208,275 +191,42 @@ def compute_clv(
     horizon_days: int = 365,
     discount_rate: float = ANNUAL_DISCOUNT_RATE,
 ) -> pd.DataFrame:
-    """
-    Compute Customer Lifetime Value using BG/NBD + Gamma-Gamma.
-
-    Produces:
-        predicted_clv
-        predicted_clv_90d
-        predicted_clv_180d
-        predicted_clv_365d
-        predicted_purchases
-        alive_probability
-        expected_avg_spend
-
-    All monetary inputs/outputs are explicitly converted to float to avoid
-    PostgreSQL Decimal / NumPy object dtype problems.
-    """
-
+    """Discount future purchase-day revenue using end-of-period cash flows."""
     from clvforge.models.bgnbd import predict_purchases
 
+    if horizon_days < 1 or not np.isfinite(discount_rate) or discount_rate < 0:
+        raise ValueError("Expected a positive horizon and a finite nonnegative annual rate")
     df = rfm_df.copy()
+    df["monetary_value"] = df["monetary_value"].astype(float)
+    if not np.isfinite(df["monetary_value"]).all() or (df["monetary_value"] < 0).any():
+        raise ValueError("Expected finite nonnegative monetary values")
+    df = predict_purchases(bgf, df, horizon_days)
 
-    # ------------------------------------------------------------------
-    # Ensure numerical columns are real float64 values.
-    # PostgreSQL NUMERIC columns can arrive as Decimal objects.
-    # ------------------------------------------------------------------
-    numeric_cols = [
-        "recency_days",
-        "frequency",
-        "monetary_value",
-        "total_revenue",
-        "t_days",
-    ]
+    # Customers outside the repeat-spend fit use the fitted population mean.
+    use_history = _positive_repeat_mask(df)
+    frequency = df["frequency"].where(use_history, 0)
+    monetary = df["monetary_value"].where(use_history, 0)
+    spend = ggf.conditional_expected_average_profit(frequency, monetary)
+    df["expected_avg_spend"] = spend
 
-    for col in numeric_cols:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
+    def discounted_revenue(horizon):
+        value = np.zeros(len(df))
+        previous = np.zeros(len(df))
+        for day in [*range(30, horizon, 30), horizon]:
+            count = np.asarray(bgf.predict(day / 7, df["frequency"], df["recency"], df["T"]))
+            value += (count - previous) / (1 + discount_rate) ** (day / 365)
+            previous = count
+        return value * spend
 
-    # Replace invalid input values before calling lifetimes.
-    df[numeric_cols] = (
-        df[numeric_cols]
-        .replace([np.inf, -np.inf], np.nan)
-        .fillna(0.0)
-    )
-
-    # BG/NBD uses weeks.
-    df["recency"] = df["recency_days"] / 7.0
-    df["T"] = df["t_days"] / 7.0
-
-    # Prevent invalid RFM relationships.
-    df["recency"] = df["recency"].clip(lower=0)
-    df["T"] = df["T"].clip(lower=0)
-
-    # Recency cannot be greater than T.
-    df["recency"] = np.minimum(df["recency"], df["T"])
-
-    df["frequency"] = df["frequency"].clip(lower=0)
-    df["monetary_value"] = df["monetary_value"].clip(lower=0)
-
-    # ------------------------------------------------------------------
-    # Expected average spend
-    # ------------------------------------------------------------------
-    df["expected_avg_spend"] = df["monetary_value"].astype(float)
-
-    has_repeat = df["frequency"] > 0
-
-    if has_repeat.any():
-        repeat_freq = df.loc[has_repeat, "frequency"].astype(float)
-        repeat_monetary = df.loc[has_repeat, "monetary_value"].astype(float)
-
-        expected_spend = ggf.conditional_expected_average_profit(
-            frequency=repeat_freq,
-            monetary_value=repeat_monetary,
-        )
-
-        expected_spend = np.asarray(expected_spend, dtype=float)
-
-        expected_spend = np.nan_to_num(
-            expected_spend,
-            nan=0.0,
-            posinf=0.0,
-            neginf=0.0,
-        )
-
-        expected_spend = np.maximum(expected_spend, 0.0)
-
-        df.loc[has_repeat, "expected_avg_spend"] = expected_spend
-
-    # Final cleanup.
-    df["expected_avg_spend"] = (
-        pd.to_numeric(df["expected_avg_spend"], errors="coerce")
-        .replace([np.inf, -np.inf], np.nan)
-        .fillna(0.0)
-        .clip(lower=0)
-        .astype(float)
-    )
-
-    # ------------------------------------------------------------------
-    # Discount rate
-    # ------------------------------------------------------------------
-    monthly_rate = (1.0 + float(discount_rate)) ** (1.0 / 12.0) - 1.0
-
-    # ------------------------------------------------------------------
-    # Calculate CLV for each requested horizon.
-    # ------------------------------------------------------------------
-    horizons = [
-        (90, "predicted_clv_90d"),
-        (180, "predicted_clv_180d"),
-        (365, "predicted_clv_365d"),
-    ]
-
-    for horizon, col in horizons:
-        try:
-            clv_values = ggf.customer_lifetime_value(
-                transaction_prediction_model=bgf,
-                frequency=df["frequency"].astype(float),
-                recency=df["recency"].astype(float),
-                T=df["T"].astype(float),
-                monetary_value=df["monetary_value"].astype(float),
-                time=horizon / 30.0,
-                discount_rate=monthly_rate,
-                freq="D",
-            )
-
-            clv_values = np.asarray(clv_values, dtype=float)
-
-            # Critical: lifetimes can return NaN/inf for numerically
-            # problematic customer/model combinations.
-            clv_values = np.nan_to_num(
-                clv_values,
-                nan=0.0,
-                posinf=0.0,
-                neginf=0.0,
-            )
-
-            clv_values = np.maximum(clv_values, 0.0)
-
-            df[col] = clv_values
-
-        except Exception as exc:
-            log.warning(
-                f"Gamma-Gamma CLV failed for {horizon}d: {exc}. "
-                "Falling back to expected spend."
-            )
-
-            # Safe fallback:
-            # expected purchases will be applied later through BG/NBD,
-            # but at minimum this guarantees a valid monetary value.
-            df[col] = df["expected_avg_spend"].astype(float)
-
-    # ------------------------------------------------------------------
-    # Primary horizon CLV
-    # ------------------------------------------------------------------
-    if horizon_days in (90, 180, 365):
-        primary_col = f"predicted_clv_{horizon_days}d"
-        df["predicted_clv"] = df[primary_col].astype(float)
-    else:
-        try:
-            primary_clv = ggf.customer_lifetime_value(
-                transaction_prediction_model=bgf,
-                frequency=df["frequency"].astype(float),
-                recency=df["recency"].astype(float),
-                T=df["T"].astype(float),
-                monetary_value=df["monetary_value"].astype(float),
-                time=float(horizon_days) / 30.0,
-                discount_rate=monthly_rate,
-                freq="D",
-            )
-
-            primary_clv = np.asarray(primary_clv, dtype=float)
-
-            primary_clv = np.nan_to_num(
-                primary_clv,
-                nan=0.0,
-                posinf=0.0,
-                neginf=0.0,
-            )
-
-            df["predicted_clv"] = np.maximum(primary_clv, 0.0)
-
-        except Exception as exc:
-            log.warning(
-                f"Primary {horizon_days}d CLV calculation failed: {exc}. "
-                "Using 365d CLV as fallback."
-            )
-
-            df["predicted_clv"] = df["predicted_clv_365d"].astype(float)
-
-    # ------------------------------------------------------------------
-    # BG/NBD purchase count + P(alive)
-    # ------------------------------------------------------------------
-    df = predict_purchases(
-        bgf,
-        df,
-        horizon_days=horizon_days,
-    )
-
-    # ------------------------------------------------------------------
-    # Final numerical safety pass.
-    # ------------------------------------------------------------------
-    required_numeric = [
-        "predicted_purchases",
-        "predicted_clv",
-        "predicted_clv_90d",
-        "predicted_clv_180d",
-        "predicted_clv_365d",
-        "alive_probability",
-        "expected_avg_spend",
-    ]
-
-    for col in required_numeric:
-        if col in df.columns:
-            df[col] = pd.to_numeric(
-                df[col],
-                errors="coerce",
-            )
-
-            df[col] = df[col].replace(
-                [np.inf, -np.inf],
-                np.nan,
-            )
-
-    # predicted_clv is NOT NULL in PostgreSQL.
-    # Therefore it must never remain NaN.
-    df["predicted_clv"] = (
-        df["predicted_clv"]
-        .fillna(0.0)
-        .clip(lower=0)
-        .astype(float)
-    )
-
-    # Same protection for the horizon columns.
-    for col in [
-        "predicted_clv_90d",
-        "predicted_clv_180d",
-        "predicted_clv_365d",
-    ]:
-        df[col] = (
-            df[col]
-            .fillna(0.0)
-            .clip(lower=0)
-            .astype(float)
-        )
-
-    df["predicted_purchases"] = (
-        df["predicted_purchases"]
-        .fillna(0.0)
-        .clip(lower=0)
-        .astype(float)
-    )
-
-    df["alive_probability"] = (
-        df["alive_probability"]
-        .fillna(0.0)
-        .clip(lower=0, upper=1)
-        .astype(float)
-    )
-
-    log.info(
-        f"CLV computed for {len(df):,} customers | "
-        f"mean={df['predicted_clv'].mean():.2f} | "
-        f"median={df['predicted_clv'].median():.2f} | "
-        f"null_clv={df['predicted_clv'].isna().sum()}"
-    )
-
+    for horizon in {90, 180, 365, horizon_days}:
+        df[f"predicted_clv_{horizon}d"] = discounted_revenue(horizon)
+    df["predicted_clv"] = df[f"predicted_clv_{horizon_days}d"]
+    numeric = df[["predicted_clv", "predicted_clv_90d", "predicted_clv_180d",
+                  "predicted_clv_365d", "predicted_purchases", "expected_avg_spend", "alive_probability"]]
+    if not np.isfinite(numeric).all().all() or (numeric < 0).any().any():
+        raise ValueError("Probabilistic model produced invalid forecasts")
     return df
 
-
-# ---------------------------------------------------------------------------
-# Churn risk classifier
-# ---------------------------------------------------------------------------
 
 def classify_churn_risk(
     alive_probability: pd.Series

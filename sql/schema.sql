@@ -119,6 +119,8 @@ CREATE TABLE IF NOT EXISTS clv.clv_predictions (
     customer_id           UUID         NOT NULL REFERENCES clv.customers(customer_id),
     model_version         VARCHAR(40)  NOT NULL,
     predicted_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    scoring_as_of          DATE,
+    annual_discount_rate   NUMERIC,
     horizon_days          INTEGER      NOT NULL,          -- e.g. 365 for 1-year CLV
     predicted_purchases   NUMERIC(10,4),
     predicted_clv         NUMERIC(14,4) NOT NULL,
@@ -208,31 +210,7 @@ CREATE TRIGGER trg_customers_updated_at
 -- Views
 -- ---------------------------------------------------------------------------
 
--- Latest CLV per customer
-CREATE OR REPLACE VIEW clv.v_latest_clv AS
-SELECT DISTINCT ON (p.customer_id)
-    c.customer_id,
-    c.external_id,
-    c.cohort_month,
-    c.acquired_at,
-    ch.channel_name,
-    r.region_name,
-    s.segment_name,
-    p.model_version,
-    p.predicted_at,
-    p.predicted_clv,
-    p.predicted_clv_90d,
-    p.predicted_clv_180d,
-    p.predicted_clv_365d,
-    p.alive_probability,
-    p.churn_risk,
-    p.ensemble_clv
-FROM clv.clv_predictions p
-JOIN clv.customers  c  ON c.customer_id  = p.customer_id
-LEFT JOIN clv.channels ch ON ch.channel_id = c.channel_id
-LEFT JOIN clv.regions   r  ON r.region_id   = c.region_id
-LEFT JOIN clv.segments  s  ON s.segment_id  = p.segment_id
-ORDER BY p.customer_id, p.predicted_at DESC;
+\ir latest_clv.sql
 
 -- Cohort retention heatmap data
 CREATE OR REPLACE VIEW clv.v_cohort_retention AS

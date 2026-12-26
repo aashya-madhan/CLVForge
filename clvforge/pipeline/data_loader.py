@@ -76,19 +76,28 @@ def _validate_columns(df: pd.DataFrame, path: Path) -> None:
 
 
 def _clean(df: pd.DataFrame) -> pd.DataFrame:
-    """Parse dates, coerce numerics, drop bad rows, deduplicate."""
+    """Validate transaction identity fields and normalize optional metadata."""
     df = df.copy()
 
-    # Parse order_date
     df[DATE_COL] = pd.to_datetime(df[DATE_COL], utc=True, errors="coerce")
-    invalid_dates = df[DATE_COL].isna().sum()
-    if invalid_dates:
-        log.warning(f"Dropping {invalid_dates:,} rows with unparseable order_date")
-        df = df[df[DATE_COL].notna()]
-
-    # Coerce revenue
     df[REVENUE_COL] = pd.to_numeric(df[REVENUE_COL], errors="coerce")
-    df = df[df[REVENUE_COL] > 0].copy()
+    df[CUSTOMER_COL] = df[CUSTOMER_COL].astype("string").str.strip()
+    invalid = (
+        df[DATE_COL].isna() | ~np.isfinite(df[REVENUE_COL]) | (df[REVENUE_COL] < 0)
+        | df[CUSTOMER_COL].isna() | df[CUSTOMER_COL].eq("").fillna(True)
+    )
+    if invalid.any():
+        raise UnsupportedImport(
+            f"{invalid.sum()} rows have a missing customer ID, invalid timestamp, or invalid revenue. "
+            "Correct those rows before importing. Revenue must be finite and nonnegative."
+        )
+
+    ambiguous = df.duplicated(subset=[CUSTOMER_COL, DATE_COL, REVENUE_COL], keep=False)
+    if ambiguous.any():
+        raise UnsupportedImport(
+            f"{ambiguous.sum()} rows share customer, timestamp, and revenue with another row. "
+            "Remove verified duplicates or consolidate distinct same-time orders in the source."
+        )
 
     # Coerce quantity
     if "quantity" in df.columns:
@@ -97,12 +106,6 @@ def _clean(df: pd.DataFrame) -> pd.DataFrame:
     else:
         df["quantity"] = 1
 
-    # Drop nulls in key fields
-    df = df.dropna(subset=[CUSTOMER_COL, DATE_COL, REVENUE_COL])
-
-    # Normalize string columns
-    df[CUSTOMER_COL] = df[CUSTOMER_COL].astype(str).str.strip()
-
     for col in ("channel", "region", "product_category", "email"):
         if col in df.columns:
             df[col] = df[col].astype(str).str.strip().replace("nan", None)
@@ -110,18 +113,7 @@ def _clean(df: pd.DataFrame) -> pd.DataFrame:
     # Cohort month = first day of acquisition month per customer
     first_order = df.groupby(CUSTOMER_COL)[DATE_COL].min().rename("acquired_at")
     df = df.merge(first_order, on=CUSTOMER_COL, how="left")
-    df["cohort_month"] = df["acquired_at"].dt.to_period("M").dt.to_timestamp()
-
-    # Deduplicate: same customer + same date + same revenue is almost certainly a
-    # duplicate row (re-exported data, ETL retries, etc.).  Keeping duplicates
-    # inflates frequency counts fed to the BG/NBD model, which distorts the
-    # likelihood surface and can prevent convergence.
-    dedup_cols = [CUSTOMER_COL, DATE_COL, REVENUE_COL]
-    before = len(df)
-    df = df.drop_duplicates(subset=dedup_cols, keep="first")
-    dupes = before - len(df)
-    if dupes:
-        log.warning(f"Dropped {dupes:,} duplicate rows (same {dedup_cols})")
+    df["cohort_month"] = df["acquired_at"].dt.tz_localize(None).dt.to_period("M").dt.to_timestamp()
 
     log.info(f"After cleaning: {len(df):,} transactions, {df[CUSTOMER_COL].nunique():,} customers")
     return df
@@ -221,6 +213,10 @@ def _upsert_customers(
 # Transaction upsert
 # ---------------------------------------------------------------------------
 
+class UnsupportedImport(ValueError):
+    """The source cannot be imported without ambiguity or data loss."""
+
+
 def _insert_transactions(
     session: Session,
     df: pd.DataFrame,
@@ -265,13 +261,14 @@ def _insert_transactions(
         ).scalar_one()
 
         if existing_count > 0:
-            log.warning(
-                f"Skipping insert: {existing_count:,} transactions already exist "
-                f"for these customers. Truncate clv.transactions to re-ingest."
+            raise UnsupportedImport(
+                "This batch includes customers with existing transactions. "
+                "Import only complete histories for customers without transactions, or use "
+                "a fresh database for a full reload. No rows from this batch were committed."
             )
-        else:
-            session.bulk_insert_mappings(Transaction, records)  # type: ignore[arg-type]
-            session.flush()
+
+        session.bulk_insert_mappings(Transaction, records)  # type: ignore[arg-type]
+        session.flush()
 
     log.info(f"Inserted {len(records):,} transactions")
     return len(records)

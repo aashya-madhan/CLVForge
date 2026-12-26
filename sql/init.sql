@@ -13,13 +13,13 @@ CREATE EXTENSION IF NOT EXISTS "btree_gin";
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'clvforge_app') THEN
-        CREATE ROLE clvforge_app WITH LOGIN PASSWORD 'clvforge_app_secret' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+        CREATE ROLE clvforge_app WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
     END IF;
 END
 $$;
 
 -- Grant connect on the database
-GRANT CONNECT ON DATABASE clvforge TO clvforge_app;
+GRANT CONNECT ON DATABASE :"DBNAME" TO clvforge_app;
 
 -- Schema for all CLVForge objects
 CREATE SCHEMA IF NOT EXISTS clv AUTHORIZATION clvforge_app;
@@ -36,4 +36,4 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA clv
     GRANT USAGE, SELECT ON SEQUENCES TO clvforge_app;
 
 -- Set default search path
-ALTER DATABASE clvforge SET search_path TO clv, public;
+ALTER DATABASE :"DBNAME" SET search_path TO clv, public;

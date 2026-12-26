@@ -8,9 +8,9 @@ writes the results back to clv.rfm_features.
 Lifetimes convention
 ────────────────────
   recency  = time between first and last purchase (in days)
-  frequency = number of *repeat* transactions (total - 1)
+  frequency = number of distinct repeat purchase days
   T        = customer age: days from first purchase to observation date
-  monetary  = mean revenue per *repeat* transaction (excl. first purchase)
+  monetary  = mean revenue per repeat purchase day (excludes first day)
 """
 
 from __future__ import annotations
@@ -48,12 +48,12 @@ def load_transactions(as_of_date: Optional[date] = None) -> pd.DataFrame:
             t.customer_id::text,
             c.external_id,
             c.cohort_month,
-            t.order_date::date        AS order_date,
+            (t.order_date AT TIME ZONE 'UTC')::date AS order_date,
             t.revenue::float          AS revenue
         FROM clv.transactions t
         JOIN clv.customers c ON c.customer_id = t.customer_id
-        WHERE t.order_date <= :as_of
-        ORDER BY t.customer_id, t.order_date
+        WHERE t.order_date < ((CAST(:as_of AS date) + 1)::timestamp AT TIME ZONE 'UTC')
+        ORDER BY c.external_id, t.order_date, t.transaction_id
     """)
 
     with get_sync_session() as session:
@@ -95,63 +95,34 @@ def compute_rfm(
         customer_id, recency_days, frequency, monetary_value,
         total_revenue, t_days, first_purchase, last_purchase
     """
-    if as_of_date is None:
-        as_of_date = df["order_date"].max().date()
+    days = pd.to_datetime(df["order_date"], errors="raise").dt.normalize()
+    if days.isna().any():
+        raise ValueError("Transaction dates cannot be missing")
+    cutoff = pd.Timestamp(as_of_date).normalize() if as_of_date is not None else days.max()
+    purchases = df.assign(order_date=days).loc[days <= cutoff].copy()
+    purchases["revenue"] = purchases["revenue"].astype(float)
+    if (
+        purchases["customer_id"].isna().any()
+        or not np.isfinite(purchases["revenue"]).all()
+        or (purchases["revenue"] < 0).any()
+    ):
+        raise ValueError("Expected customer IDs and finite nonnegative revenue")
 
-    obs_date = pd.Timestamp(as_of_date)
-
-    agg = (
-        df.groupby("customer_id")
-        .agg(
-            first_purchase=("order_date", "min"),
-            last_purchase=("order_date", "max"),
-            total_transactions=("order_date", "count"),
-            total_revenue=("revenue", "sum"),
-            mean_revenue=("revenue", "mean"),
-        )
-        .reset_index()
-    )
-
-    # Filter out customers with too few transactions
-    agg = agg[agg["total_transactions"] >= min_transactions].copy()
-
-    # BG/NBD convention
-    agg["t_days"] = (obs_date - agg["first_purchase"]).dt.days
+    daily = purchases.groupby(["customer_id", "order_date"], as_index=False)["revenue"].sum()
+    grouped = daily.groupby("customer_id")
+    daily["repeat_revenue"] = daily["revenue"].where(grouped.cumcount() > 0)
+    agg = grouped.agg(
+        first_purchase=("order_date", "min"),
+        last_purchase=("order_date", "max"),
+        purchase_days=("order_date", "size"),
+        total_revenue=("revenue", "sum"),
+        monetary_value=("repeat_revenue", "mean"),
+    ).reset_index()
+    agg["t_days"] = (cutoff - agg["first_purchase"]).dt.days
     agg["recency_days"] = (agg["last_purchase"] - agg["first_purchase"]).dt.days
-    agg["frequency"] = (agg["total_transactions"] - 1).clip(lower=0)  # repeat purchases
-
-    # Drop customers with T=0 (first purchase on observation date) – they produce
-    # degenerate BG/NBD likelihood terms (division by ~0) that cause non-convergence.
-    # Also enforce the hard BG/NBD constraint: recency must be <= T.
-    before = len(agg)
-    agg = agg[agg["t_days"] >= min_t_days].copy()
-    dropped_zero_t = before - len(agg)
-    if dropped_zero_t:
-        log.warning(
-            f"Dropped {dropped_zero_t:,} customers with t_days < {min_t_days} "
-            f"(would cause T≈0 instability in BG/NBD likelihood)"
-        )
-
-    invalid_recency = (agg["recency_days"] > agg["t_days"]).sum()
-    if invalid_recency:
-        log.warning(
-            f"Clipping recency_days to t_days for {invalid_recency:,} customers "
-            f"where recency > T (BG/NBD constraint violation)"
-        )
-        agg["recency_days"] = agg["recency_days"].clip(upper=agg["t_days"])
-
-    # Monetary = avg revenue of repeat purchases (0-frequency customers use mean_revenue)
-    # For customers with only 1 purchase, monetary = that purchase value
-    repeat_mean = (
-        df.groupby("customer_id")
-        .apply(lambda g: g["revenue"].iloc[1:].mean() if len(g) > 1 else g["revenue"].mean())
-        .rename("monetary_value")
-        .reset_index()
-    )
-    agg = agg.merge(repeat_mean, on="customer_id", how="left")
-    agg["monetary_value"] = agg["monetary_value"].fillna(agg["mean_revenue"])
-    agg["monetary_value"] = agg["monetary_value"].clip(lower=0.01)  # Gamma-Gamma requires > 0
-
+    agg["frequency"] = agg["purchase_days"] - 1
+    agg["monetary_value"] = agg["monetary_value"].fillna(0)
+    agg = agg.loc[(agg["purchase_days"] >= min_transactions) & (agg["t_days"] >= min_t_days)]
     log.info(
         f"RFM computed: {len(agg):,} customers | "
         f"avg frequency={agg['frequency'].mean():.2f} | "
@@ -168,7 +139,7 @@ def compute_rfm(
 # Cohort retention matrix
 # ---------------------------------------------------------------------------
 
-def compute_cohort_retention(df: pd.DataFrame) -> pd.DataFrame:
+def compute_cohort_retention(df: pd.DataFrame, observed_through: date | None = None) -> pd.DataFrame:
     """
     Build a cohort × period retention matrix suitable for heatmap plotting.
 
@@ -184,6 +155,10 @@ def compute_cohort_retention(df: pd.DataFrame) -> pd.DataFrame:
         total_revenue, avg_order_value, avg_frequency
     """
     df = df.copy()
+    if observed_through is None:
+        observed_through = df["order_date"].max()
+    cutoff = pd.Timestamp(observed_through).normalize()
+    df = df.loc[df["order_date"].dt.normalize() <= cutoff].copy()
     df["period_month"] = df["order_date"].dt.to_period("M").dt.to_timestamp()
     df["cohort_month"] = pd.to_datetime(df["cohort_month"]).dt.to_period("M").dt.to_timestamp()
 
@@ -228,7 +203,8 @@ def compute_cohort_retention(df: pd.DataFrame) -> pd.DataFrame:
     )
     period_activity = period_activity.merge(freq, on=["cohort_month", "period_month"], how="left")
 
-    return period_activity[[
+    complete = period_activity["period_month"] + pd.offsets.MonthEnd(0) <= cutoff
+    return period_activity.loc[complete, [
         "cohort_month", "period_month", "periods_since",
         "customers_start", "customers_active", "retention_rate",
         "total_revenue", "avg_order_value", "avg_frequency",
@@ -260,6 +236,9 @@ def save_rfm_features(rfm_df: pd.DataFrame, as_of_date: Optional[date] = None) -
         }
         for row in rfm_df.itertuples(index=False)
     ]
+
+    if not records:
+        return 0
 
     upsert_sql = text("""
         INSERT INTO clv.rfm_features
@@ -298,6 +277,9 @@ def save_cohort_metrics(cohort_df: pd.DataFrame) -> int:
         }
         for row in cohort_df.itertuples(index=False)
     ]
+
+    if not records:
+        return 0
 
     upsert_sql = text("""
         INSERT INTO clv.cohort_metrics

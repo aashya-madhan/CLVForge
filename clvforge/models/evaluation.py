@@ -10,11 +10,12 @@ Provides:
 
 from __future__ import annotations
 
-from typing import Optional
+import math
+from numbers import Integral
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+
 
 from clvforge.utils.logger import get_logger
 
@@ -25,91 +26,98 @@ log = get_logger(__name__)
 # Core regression metrics
 # ---------------------------------------------------------------------------
 
-def regression_metrics(
-    y_true: np.ndarray | pd.Series,
-    y_pred: np.ndarray | pd.Series,
-    label: str = "model",
-) -> dict:
-    """
-    Compute a standard suite of regression metrics.
+def _revenue_arrays(y_true, y_pred):
+    actual, predicted = (np.asarray(values, dtype=float) for values in (y_true, y_pred))
+    if actual.ndim != 1 or predicted.ndim != 1 or actual.shape != predicted.shape:
+        raise ValueError("Expected one-dimensional arrays of equal length")
+    for values in (actual, predicted):
+        if not np.isfinite(values).all() or (values < 0).any():
+            raise ValueError("Revenue must be finite and nonnegative")
+    return actual, predicted
 
-    Returns
-    -------
-    dict: mae, rmse, mape, r2, gini, n_samples
-    """
-    y_true = np.asarray(y_true, dtype=float)
-    y_pred = np.asarray(y_pred, dtype=float).clip(min=0)
 
-    mae = mean_absolute_error(y_true, y_pred)
-    rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
-    r2 = r2_score(y_true, y_pred)
-    mape = float(np.mean(np.abs((y_true - y_pred) / np.where(y_true > 0, y_true, 1)))) * 100
-    gini = _gini_coefficient(y_true, y_pred)
+def _rounded(value, digits):
+    return round(float(value), digits) if math.isfinite(value) else None
 
-    metrics = {
-        "label": label,
-        "n_samples": len(y_true),
-        "mae": round(mae, 4),
-        "rmse": round(rmse, 4),
-        "mape_pct": round(mape, 2),
-        "r2": round(r2, 4),
-        "gini": round(gini, 4),
-    }
-    log.info(f"[{label}] MAE={mae:.2f}  RMSE={rmse:.2f}  MAPE={mape:.1f}%  R²={r2:.4f}  Gini={gini:.4f}")
+
+def regression_metrics(y_true, y_pred, label: str = "model") -> dict:
+    """Evaluate aligned nonnegative revenue arrays. Undefined metrics are None."""
+    actual, predicted = _revenue_arrays(y_true, y_pred)
+    n = len(actual)
+    positive = actual > 0
+    eligible = int(positive.sum())
+    metrics = dict(
+        label=label, n_samples=n, mape_eligible_count=eligible,
+        mape_coverage=eligible / n if n else None,
+        mae=None, rmse=None, mape_pct=None, wape_pct=None, r2=None, gini=None,
+    )
+    if not n:
+        return metrics
+
+    # Scale absolute errors before squaring or summing to avoid overflow.
+    scale = max(float(actual.max()), float(predicted.max())) or 1.0
+    scaled_actual = actual / scale
+    error = np.abs(actual - predicted) / scale
+    mse = np.mean(error ** 2)
+    variance = np.var(scaled_actual)
+    metrics.update(
+        mae=_rounded(np.mean(error) * scale, 4),
+        rmse=_rounded(np.sqrt(mse) * scale, 4),
+        gini=_gini_coefficient(actual, predicted),
+    )
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        if eligible:
+            metrics["mape_pct"] = _rounded(
+                np.mean(np.abs(actual[positive] - predicted[positive]) / actual[positive]) * 100, 2
+            )
+            metrics["wape_pct"] = _rounded(np.sum(error) / np.sum(scaled_actual) * 100, 2)
+        if n >= 2 and variance > 0:
+            metrics["r2"] = _rounded(1 - mse / variance, 4)
     return metrics
 
 
-def _gini_coefficient(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    """
-    Normalised Gini coefficient (measures rank-ordering ability).
-    Ranges from 0 (random) to 1 (perfect ranking).
-    """
-    n = len(y_true)
-    if n == 0:
-        return 0.0
-    sorted_idx = np.argsort(y_pred)
-    sorted_true = y_true[sorted_idx]
-    cumulative = np.cumsum(sorted_true)
-    gini_sum = np.sum(cumulative) / (cumulative[-1] * n) - (n + 1) / (2 * n)
-    return float(gini_sum)
+def _gini_coefficient(y_true: np.ndarray, y_pred: np.ndarray) -> float | None:
+    """Normalized revenue Gini, with average ranks for ties and +1 for perfect ranking."""
+    if len(y_true) < 2 or np.all(y_true == y_true[0]):
+        return None
+    weights = y_true / y_true.max()
+    centered = (len(y_true) + 1) / 2
+    ideal = pd.Series(y_true).rank().to_numpy() - centered
+    predicted = pd.Series(y_pred).rank().to_numpy() - centered
+    return _rounded(np.dot(weights, predicted) / np.dot(weights, ideal), 4)
 
 
-# ---------------------------------------------------------------------------
-# Decile lift table
-# ---------------------------------------------------------------------------
-
-def decile_lift_table(
-    y_true: np.ndarray | pd.Series,
-    y_pred: np.ndarray | pd.Series,
-    n_deciles: int = 10,
-) -> pd.DataFrame:
-    """
-    Build a decile-level lift table comparing model vs. random assignment.
-
-    Returns DataFrame with columns:
-        decile, n_customers, pred_clv_mean, actual_clv_mean, lift
-    """
-    df = pd.DataFrame({"actual": np.asarray(y_true), "pred": np.asarray(y_pred)})
-    df["decile"] = pd.qcut(df["pred"], q=n_deciles, labels=False, duplicates="drop") + 1
-    df["decile"] = n_deciles + 1 - df["decile"]  # 1 = highest predicted
-
-    overall_mean = df["actual"].mean()
-
-    table = (
-        df.groupby("decile")
-        .agg(
-            n_customers=("actual", "count"),
-            pred_clv_mean=("pred", "mean"),
-            actual_clv_mean=("actual", "mean"),
-        )
-        .reset_index()
+def decile_lift_table(y_true, y_pred, n_deciles: int = 10) -> pd.DataFrame:
+    """Return occupied prediction quantile buckets, highest predictions first."""
+    if not isinstance(n_deciles, Integral) or n_deciles < 1:
+        raise ValueError("n_deciles must be a positive integer")
+    actual, predicted = _revenue_arrays(y_true, y_pred)
+    columns = ["decile", "n_customers", "pred_clv_mean", "actual_clv_mean", "lift"]
+    if not len(actual):
+        return pd.DataFrame(columns=columns)
+    ranks = pd.Series(predicted).rank()
+    buckets = (
+        pd.qcut(ranks, min(n_deciles, len(ranks)), labels=False, duplicates="drop")
+        if ranks.nunique() > 1 else pd.Series(0, index=ranks.index)
     )
-    table["lift"] = (table["actual_clv_mean"] / overall_mean).round(3)
-    table = table.sort_values("decile").reset_index(drop=True)
-
-    log.info(f"Decile lift table (top decile lift = {table.iloc[0]['lift']:.2f}x):\n{table.to_string(index=False)}")
+    actual_scale = actual.max() or 1.0
+    pred_scale = predicted.max() or 1.0
+    df = pd.DataFrame({
+        "actual": actual / actual_scale,
+        "pred": predicted / pred_scale,
+        "bucket": buckets,
+    })
+    table = df.groupby("bucket", sort=True).agg(
+        n_customers=("actual", "size"),
+        pred_clv_mean=("pred", "mean"),
+        actual_clv_mean=("actual", "mean"),
+    ).iloc[::-1].reset_index(drop=True)
+    table.insert(0, "decile", range(1, len(table) + 1))
+    overall = df["actual"].mean()
+    table["lift"] = (table["actual_clv_mean"] / overall).round(3) if overall else None
+    table["actual_clv_mean"] *= actual_scale
+    table["pred_clv_mean"] *= pred_scale
     return table
-
 
 # ---------------------------------------------------------------------------
 # Calibration / holdout split
@@ -175,6 +183,8 @@ def compare_models(
         regression_metrics(y_true, preds, label=name)
         for name, preds in predictions.items()
     ]
+    if not rows:
+        return pd.DataFrame()
     report = pd.DataFrame(rows).sort_values("mae").reset_index(drop=True)
     log.info(f"Model comparison:\n{report.to_string(index=False)}")
-    return report
+    return report.astype(object).where(report.notna(), None)
