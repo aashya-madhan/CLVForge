@@ -19,7 +19,7 @@ def configure_logging(level: str = "INFO", json: bool = False) -> None:
         if json
         else "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{extra[module]}</cyan> | {message}"
     )
-    logger.add(sys.stderr, format=fmt, level=level, colorize=not json)
+    logger.add(sys.stderr, format=fmt, level=level, colorize=not json, diagnose=False)
     logger.add(
         "logs/clvforge_{time:YYYY-MM-DD}.log",
         format=fmt,
@@ -27,4 +27,5 @@ def configure_logging(level: str = "INFO", json: bool = False) -> None:
         rotation="00:00",
         retention="30 days",
         compression="gz",
+        diagnose=False,
     )

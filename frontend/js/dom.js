@@ -1,0 +1,7 @@
+const HTML_ENTITIES = {
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+};
+
+export function escapeHTML(value) {
+  return String(value).replace(/[&<>"']/g, character => HTML_ENTITIES[character]);
+}

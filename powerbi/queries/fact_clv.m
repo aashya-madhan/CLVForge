@@ -1,7 +1,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // CLVForge – Power Query M
 // Table: fact_clv  (from clv.v_latest_clv)
-// One row per customer with the most recent CLV prediction.
+// One row per customer in the newest scoring batch.
 // ─────────────────────────────────────────────────────────────────────────────
 let
     // ── 1. Connect ────────────────────────────────────────────────────────────
@@ -52,9 +52,9 @@ let
     // ── 4. Add CLV Tier column ────────────────────────────────────────────────
     with_tier = Table.AddColumn(
         typed, "clv_tier",
-        each if [ensemble_clv] >= 1000 then "Platinum"
-             else if [ensemble_clv] >= 500  then "Gold"
-             else if [ensemble_clv] >= 200  then "Silver"
+        each if [predicted_clv] >= 1000 then "Platinum"
+             else if [predicted_clv] >= 500  then "Gold"
+             else if [predicted_clv] >= 200  then "Silver"
              else "Bronze",
         type text
     ),
@@ -62,7 +62,7 @@ let
     // ── 5. Sort ───────────────────────────────────────────────────────────────
     sorted = Table.Sort(
         with_tier,
-        {{"ensemble_clv", Order.Descending}}
+        {{"predicted_clv", Order.Descending}}
     )
 in
     sorted

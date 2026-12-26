@@ -32,7 +32,7 @@ let
     // Add month-start column for aggregation
     with_month = Table.AddColumn(
         typed, "order_month",
-        each Date.StartOfMonth( DateTime.Date( [order_date] ) ),
+        each Date.StartOfMonth( DateTime.Date( DateTimeZone.SwitchZone( [order_date], 0 ) ) ),
         type date
     ),
 

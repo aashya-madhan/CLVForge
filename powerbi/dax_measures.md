@@ -12,11 +12,11 @@ calculated table: `_Measures = ROW("x", 1)` then add measures to it).
 Total Customers =
 DISTINCTCOUNT( v_latest_clv[customer_id] )
 
--- Total Portfolio CLV (sum of ensemble CLV)
+-- Total Portfolio CLV (sum of primary revenue CLV)
 Total Portfolio CLV =
 SUMX(
     v_latest_clv,
-    v_latest_clv[ensemble_clv]
+    v_latest_clv[predicted_clv]
 )
 
 -- Average Predicted CLV
@@ -75,7 +75,7 @@ DIVIDE( [High Churn Customers], [Total Customers], 0 )
 -- Churn Risk at-risk CLV (revenue at risk)
 CLV at Risk =
 CALCULATE(
-    SUMX( v_latest_clv, v_latest_clv[ensemble_clv] ),
+    SUMX( v_latest_clv, v_latest_clv[predicted_clv] ),
     v_latest_clv[churn_risk] IN { "high", "medium" }
 )
 ```
@@ -159,7 +159,7 @@ DIVIDE(
 -- At-Risk + Cannot Lose Them combined CLV
 Critical Segment CLV =
 CALCULATE(
-    SUMX( v_latest_clv, v_latest_clv[ensemble_clv] ),
+    SUMX( v_latest_clv, v_latest_clv[predicted_clv] ),
     v_latest_clv[segment_name] IN { "at_risk", "cannot_lose_them" }
 )
 ```
@@ -173,7 +173,7 @@ CALCULATE(
 Channel Avg CLV =
 AVERAGEX(
     FILTER( v_latest_clv, v_latest_clv[channel_name] <> BLANK() ),
-    v_latest_clv[ensemble_clv]
+    v_latest_clv[predicted_clv]
 )
 
 -- Channel Revenue (from transactions)
@@ -183,7 +183,7 @@ SUMX(
     transactions[revenue]
 )
 
--- CLV / Channel Revenue ratio (CLV ROI proxy)
+-- Projected CLV divided by observed channel revenue
 CLV to Revenue Ratio =
 DIVIDE( [Total Portfolio CLV], [Channel Revenue], 0 )
 
@@ -237,48 +237,49 @@ DIVIDE(
 
 ---
 
-## 7. Model Quality (Model Registry page)
+## 7. XGBoost Holdout Metrics
 
 ```dax
--- Active Model MAE
+-- Extract metrics.model.mae and metrics.model.r2 in Power Query
+-- for chronological_holdout evaluation rows.
 Active Model MAE =
 CALCULATE(
     -- model_registry.metrics is a JSON column; extract in Power Query
     MAX( model_registry[metric_mae] ),
-    model_registry[is_active] = TRUE()
+    model_registry[is_active] = TRUE(),
+    model_registry[model_name] = "xgb_clv"
 )
 
 -- Active Model R²
 Active Model R2 =
 CALCULATE(
     MAX( model_registry[metric_r2] ),
-    model_registry[is_active] = TRUE()
+    model_registry[is_active] = TRUE(),
+    model_registry[model_name] = "xgb_clv"
 )
 
 -- Training rows for active model
 Active Model Training Rows =
 CALCULATE(
     MAX( model_registry[training_rows] ),
-    model_registry[is_active] = TRUE()
+    model_registry[is_active] = TRUE(),
+    model_registry[model_name] = "xgb_clv"
 )
 ```
 
 ---
 
-## 8. CLV Decile Table (calculated table)
+## 8. CLV Quantile Boundaries
 
-Paste into **New Table** in Power BI:
+Decile 1 is the highest forecast range. Ties can produce repeated boundaries. Paste into **New Table** in Power BI.
 
 ```dax
 CLV Deciles =
-VAR decile_size = CEILING( [Total Customers] / 10, 1 )
-RETURN
 ADDCOLUMNS(
     GENERATESERIES( 1, 10, 1 ),
     "Decile",     [Value],
-    "Min CLV",    PERCENTILEX.INC( v_latest_clv, v_latest_clv[ensemble_clv], ([Value] - 1) * 0.1 ),
-    "Max CLV",    PERCENTILEX.INC( v_latest_clv, v_latest_clv[ensemble_clv], [Value] * 0.1 ),
-    "Customers",  decile_size
+    "Min CLV",    PERCENTILEX.INC( v_latest_clv, v_latest_clv[predicted_clv], (10 - [Value]) * 0.1 ),
+    "Max CLV",    PERCENTILEX.INC( v_latest_clv, v_latest_clv[predicted_clv], (11 - [Value]) * 0.1 )
 )
 ```
 
@@ -299,7 +300,7 @@ SWITCH(
 
 -- CLV Tier Label
 CLV Tier =
-VAR clv = SELECTEDVALUE( v_latest_clv[ensemble_clv] )
+VAR clv = SELECTEDVALUE( v_latest_clv[predicted_clv] )
 RETURN
 SWITCH(
     TRUE(),

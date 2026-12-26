@@ -29,7 +29,7 @@ class CustomerSummary(CLVBase):
     region_name: Optional[str] = None
     segment_name: Optional[str] = None
     acquired_at: Optional[datetime] = None
-    is_active: bool = True
+    is_active: Optional[bool] = None
 
 
 class CustomerDetail(CustomerSummary):
@@ -64,16 +64,6 @@ class CLVPredictionOut(CLVBase):
     xgb_clv: Optional[float] = None
     ensemble_clv: Optional[float] = None
     segment_id: Optional[int] = None
-
-
-class CLVBatchRequest(BaseModel):
-    customer_ids: list[str] = Field(..., min_length=1, max_length=500)
-    horizon_days: int = Field(default=365, ge=1, le=1825)
-
-
-class CLVBatchResponse(BaseModel):
-    results: list[CustomerDetail]
-    total: int
 
 
 # ---------------------------------------------------------------------------
@@ -137,46 +127,3 @@ class PaginatedResponse(BaseModel):
     page: int
     page_size: int
     pages: int
-
-
-# ---------------------------------------------------------------------------
-# Pipeline / run schemas
-# ---------------------------------------------------------------------------
-
-class PipelineRunOut(CLVBase):
-    run_id: int
-    run_name: str
-    started_at: datetime
-    finished_at: Optional[datetime] = None
-    status: str
-    rows_ingested: Optional[int] = None
-    rows_scored: Optional[int] = None
-    error_msg: Optional[str] = None
-
-
-class PipelineTriggerRequest(BaseModel):
-    model_config = {"protected_namespaces": ()}
-
-    run_type: str = Field(
-        default="full",
-        pattern="^(full|ingest|score|features|segment)$",
-    )
-    file_path: Optional[str] = None
-    model_version: Optional[str] = None
-    generate_synthetic: bool = False
-
-
-# ---------------------------------------------------------------------------
-# Model registry schemas
-# ---------------------------------------------------------------------------
-
-class ModelRegistryOut(CLVBase):
-    model_id: int
-    model_name: str
-    model_version: str
-    artifact_path: str
-    trained_at: datetime
-    training_rows: Optional[int] = None
-    metrics: Optional[dict] = None
-    hyperparams: Optional[dict] = None
-    is_active: bool

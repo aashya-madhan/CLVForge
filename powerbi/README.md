@@ -11,7 +11,6 @@ CLV analytics report.
 ```
 powerbi/
 ├── README.md                  ← this file
-├── clvforge_powerbi.pbit      ← Power BI template (import into Desktop)
 ├── dax_measures.md            ← all DAX measure definitions
 ├── queries/
 │   ├── dim_customers.m        ← Power Query M – customer dimension
@@ -33,7 +32,6 @@ powerbi/
 |---|---|---|
 | Power BI Desktop | ≥ May 2024 | Free download from Microsoft |
 | PostgreSQL ODBC driver | 16.00+ | [psqlodbc](https://www.postgresql.org/ftp/odbc/versions/) |
-| CLVForge API running | — | Needed only for DirectQuery refresh |
 | CLVForge pipeline run | — | Database must be populated first |
 
 ---
@@ -54,12 +52,12 @@ import mode reports.
 ### 3 – Get Data → ODBC
 
 1. Select **ODBC** as data source.
-2. In the DSN dropdown choose **PostgreSQL35W** or create a new one:
-   - Server:   `localhost` (or your Docker host IP)
+2. In the DSN dropdown choose **CLVForge_PostgreSQL** or create a new one:
+   - Server:   `the configured PostgreSQL host`
    - Port:     `5432`
-   - Database: `clvforge`
-   - User:     `clvforge`
-   - Password: `clvforge_secret`
+   - Database: your analytics database
+   - User:     your read-only reporting role
+   - Password: the secret configured for that role
 3. Set **schema** to `clv` so all CLVForge tables appear.
 
 ### 4 – Load Tables / Views
@@ -68,7 +66,7 @@ Import the following objects (use **Import** mode for best performance):
 
 | Object | Type | Notes |
 |---|---|---|
-| `clv.v_latest_clv` | View | Primary fact – one row per customer |
+| `clv.v_latest_clv` | View | Primary fact – one row per customer in the latest scoring batch |
 | `clv.v_cohort_retention` | View | Cohort retention heatmap |
 | `clv.v_cohort_channel_revenue` | View | Revenue by cohort × channel |
 | `clv.customers` | Table | Customer dimension |

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Optional
 from uuid import UUID
 
@@ -10,8 +11,6 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from clvforge.api.schemas.clv import (
-    CLVBatchRequest,
-    CLVBatchResponse,
     CustomerDetail,
     CustomerSummary,
     PaginatedResponse,
@@ -30,12 +29,14 @@ log = get_logger(__name__)
 
 @router.get("/", response_model=PaginatedResponse, summary="List customers")
 async def list_customers(
+    search: str | None = Query(default=None, min_length=1, max_length=40),
+    sort: str = Query(default="clv_desc", pattern="^(clv_desc|clv_asc|alive_desc)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     segment: Optional[str] = Query(default=None),
     channel: Optional[str] = Query(default=None),
-    cohort_from: Optional[str] = Query(default=None, description="YYYY-MM-DD"),
-    cohort_to: Optional[str] = Query(default=None, description="YYYY-MM-DD"),
+    cohort_from: Optional[date] = Query(default=None, description="YYYY-MM-DD"),
+    cohort_to: Optional[date] = Query(default=None, description="YYYY-MM-DD"),
     churn_risk: Optional[str] = Query(default=None, pattern="^(low|medium|high)$"),
     db: AsyncSession = Depends(get_db),
 ) -> PaginatedResponse:
@@ -44,22 +45,32 @@ async def list_customers(
     filters = _build_customer_filters(segment, channel, cohort_from, cohort_to, churn_risk)
     where_clause = f"WHERE {' AND '.join(filters)}" if filters else ""
 
+    if search:
+        filters.append("strpos(replace(customer_id::text, '-', ''), :search) > 0")
+        where_clause = f"WHERE {' AND '.join(filters)}"
+    order = {
+        "clv_desc": "predicted_clv DESC",
+        "clv_asc": "predicted_clv ASC",
+        "alive_desc": "alive_probability DESC NULLS LAST",
+    }[sort]
     count_sql = text(f"""
         SELECT COUNT(*) FROM clv.v_latest_clv {where_clause}
     """)
     data_sql = text(f"""
         SELECT
-            customer_id, external_id, cohort_month, channel_name, region_name,
+            customer_id, 'CID-' || left(replace(customer_id::text, '-', ''), 12), cohort_month, channel_name, region_name,
             segment_name, acquired_at, predicted_clv, predicted_clv_90d,
             predicted_clv_180d, predicted_clv_365d, alive_probability,
             churn_risk, ensemble_clv, model_version, predicted_at
         FROM clv.v_latest_clv
         {where_clause}
-        ORDER BY ensemble_clv DESC NULLS LAST
+        ORDER BY {order}, customer_id
         LIMIT :limit OFFSET :offset
     """)
 
     params = _filter_params(segment, channel, cohort_from, cohort_to, churn_risk)
+    if search:
+        params["search"] = search.strip().lower().removeprefix("cid-").replace("-", "")
     total_result = await db.execute(count_sql, params)
     total = total_result.scalar_one()
 
@@ -87,7 +98,7 @@ async def get_customer(
 ) -> CustomerDetail:
     sql = text("""
         SELECT
-            customer_id, external_id, cohort_month, channel_name, region_name,
+            customer_id, 'CID-' || left(replace(customer_id::text, '-', ''), 12), cohort_month, channel_name, region_name,
             segment_name, acquired_at, predicted_clv, predicted_clv_90d,
             predicted_clv_180d, predicted_clv_365d, alive_probability,
             churn_risk, ensemble_clv, model_version, predicted_at
@@ -111,11 +122,12 @@ async def get_customer_rfm(
     db: AsyncSession = Depends(get_db),
 ) -> RFMFeatureOut:
     sql = text("""
-        SELECT customer_id, as_of_date, recency_days, frequency,
-               monetary_value::float, total_revenue::float, t_days
-        FROM clv.rfm_features
-        WHERE customer_id = :cid
-        ORDER BY as_of_date DESC LIMIT 1
+        SELECT rf.customer_id, rf.as_of_date, rf.recency_days, rf.frequency,
+               rf.monetary_value::float, rf.total_revenue::float, rf.t_days
+        FROM clv.v_latest_clv lc
+        JOIN clv.rfm_features rf ON rf.customer_id = lc.customer_id
+            AND rf.as_of_date = lc.scoring_as_of
+        WHERE lc.customer_id = :cid
     """)
     result = await db.execute(sql, {"cid": str(customer_id)})
     row = result.fetchone()
@@ -130,31 +142,6 @@ async def get_customer_rfm(
         total_revenue=float(row[5]),
         t_days=row[6],
     )
-
-
-# ---------------------------------------------------------------------------
-# Batch CLV lookup
-# ---------------------------------------------------------------------------
-
-@router.post("/batch", response_model=CLVBatchResponse, summary="Batch CLV lookup")
-async def batch_clv(
-    request: CLVBatchRequest,
-    db: AsyncSession = Depends(get_db),
-) -> CLVBatchResponse:
-    sql = text("""
-        SELECT
-            customer_id, external_id, cohort_month, channel_name, region_name,
-            segment_name, acquired_at, predicted_clv, predicted_clv_90d,
-            predicted_clv_180d, predicted_clv_365d, alive_probability,
-            churn_risk, ensemble_clv, model_version, predicted_at
-        FROM clv.v_latest_clv
-        WHERE external_id = ANY(:ids)
-        LIMIT 500
-    """)
-    result = await db.execute(sql, {"ids": request.customer_ids})
-    rows = result.fetchall()
-    items = [_row_to_customer_detail(r) for r in rows]
-    return CLVBatchResponse(results=items, total=len(items))
 
 
 # ---------------------------------------------------------------------------

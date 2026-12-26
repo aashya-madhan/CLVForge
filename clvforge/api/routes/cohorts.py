@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
@@ -18,8 +19,8 @@ log = get_logger(__name__)
 
 @router.get("/", response_model=list[CohortMetricOut], summary="List cohort metrics")
 async def list_cohort_metrics(
-    cohort_from: Optional[str] = Query(default=None, description="YYYY-MM-DD"),
-    cohort_to: Optional[str] = Query(default=None, description="YYYY-MM-DD"),
+    cohort_from: Optional[date] = Query(default=None, description="YYYY-MM-DD"),
+    cohort_to: Optional[date] = Query(default=None, description="YYYY-MM-DD"),
     max_periods: int = Query(default=24, ge=1, le=60),
     db: AsyncSession = Depends(get_db),
 ) -> list[CohortMetricOut]:
@@ -72,7 +73,6 @@ async def retention_matrix(
     rows = result.fetchall()
 
     from collections import defaultdict
-    import datetime
 
     data: dict = defaultdict(dict)
     for row in rows:
@@ -106,19 +106,18 @@ async def segment_summary(
 ) -> list[SegmentSummaryOut]:
     sql = text("""
         SELECT
-            s.segment_name,
+            lc.segment_name,
             COUNT(DISTINCT lc.customer_id)              AS customer_count,
-            AVG(rf.recency_days)::float                 AS avg_recency_days,
+            AVG(rf.t_days - rf.recency_days)::float                 AS avg_recency_days,
             AVG(rf.frequency)::float                    AS avg_frequency,
             AVG(rf.monetary_value)::float               AS avg_monetary_value,
             AVG(rf.total_revenue)::float                AS avg_total_revenue,
             AVG(lc.predicted_clv)::float                AS avg_predicted_clv
         FROM clv.v_latest_clv lc
         LEFT JOIN clv.rfm_features rf ON rf.customer_id = lc.customer_id
-            AND rf.as_of_date = (SELECT MAX(as_of_date) FROM clv.rfm_features)
-        LEFT JOIN clv.segments s ON s.segment_name = lc.segment_name
+            AND rf.as_of_date = lc.scoring_as_of
         WHERE lc.segment_name IS NOT NULL
-        GROUP BY s.segment_name
+        GROUP BY lc.segment_name
         ORDER BY avg_predicted_clv DESC NULLS LAST
     """)
     result = await db.execute(sql)

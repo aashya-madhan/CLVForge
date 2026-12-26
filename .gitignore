@@ -46,18 +46,9 @@ htmlcov/
 .pytest_cache/
 coverage.xml
 
-# Docker
-docker-compose.override.yml
-
 # Logs
 *.log
 logs/
 
-# ChromaDB
-chroma_db/
-
 # Power BI
 *.pbix
-
-# Alembic
-alembic/versions/*.pyc
